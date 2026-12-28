@@ -9,17 +9,15 @@ const inName = fs.readdirSync(inDir).find((name) => name.endsWith(".in"));
 const inFd = fs.openSync(inDir + "/" + inName, "r");
 const outFd = fs.openSync(outDir + "/" + inName.slice(0, -3) + ".out", "w");
 
-const LANE = 65536;
-const CHUNK = 2 * LANE;
-const BASE = 64; // room before the chunk for a space carried over from the last one
-const SLICE = 1024; // byte pairs per squeeze() call: short calls get compiled once, with no OSR compile first
-
+const CHUNK = 131072;
+const BASE = 64; // the chunk starts here, so a space held back from the last one fits before it
+const SLICE = 512; // words per squeeze() call: short calls get the loop compiled once, with no OSR compile first
 const bytes = new Uint8Array(BASE + CHUNK + 8);
 
-// The state is what the output ends with: a word, a line start, or a space that a newline would take back.
+// What the output ends with. A newline takes a SPACE back.
 const WORD = 0;
-const LINE_START = 0x10000;
-const SPACE = 0x20000;
+const LINE_START = 1;
+const SPACE = 2;
 
 function readChunk() {
   let n = 0;
@@ -35,105 +33,117 @@ function writeAll(from, to) {
   while (from < to) from += fs.writeSync(outFd, bytes, from, to - from);
 }
 
-function squeezeFile(n) {
-  const pairs = new Uint16Array(bytes.buffer);
-  const view = new DataView(bytes.buffer);
-
-  // table[state | pair]: bits 0-15 xor the pair into its output, 16-17 are the next state,
-  // 29-30 how many of the 2 bytes w does not advance by, 31 takes back the space before the pair.
-  // A pair of two ordinary bytes is 0, so only the rows and columns of the three separators are filled.
-  const table = new Int32Array(3 << 16);
-  const SHORT = 1 << 29;
-  const TAKE_BACK = 1 << 31;
-  for (let s = 0; s < 3 << 16; s += 1 << 16) {
-    table.fill(SPACE, s | 0x2000, s | 0x2100);
-    table.fill(SPACE | 0x2900, s | 0x0900, s | 0x0a00);
-    table.fill(LINE_START, s | 0x0a00, s | 0x0b00);
+// Byte classes: 0 text, 1 space, 2 newline, 3 tab. A pair's class is low | high << 2.
+function pairClasses() {
+  const classes = new Uint8Array(65536);
+  classes.fill(1 << 2, 0x2000, 0x2100);
+  classes.fill(2 << 2, 0x0a00, 0x0b00);
+  classes.fill(3 << 2, 0x0900, 0x0a00);
+  for (let row = 0; row < 65536; row += 256) {
+    const high = classes[row];
+    classes[row | 32] = high | 1;
+    classes[row | 10] = high | 2;
+    classes[row | 9] = high | 3;
   }
-  for (let b = 0; b < 256; b++) {
-    const row = b << 8;
-    table[row | 9] = 0x29;
-    table[LINE_START | row | 32] = table[SPACE | row | 32] = SHORT | (32 ^ b);
-    table[LINE_START | row | 9] = table[SPACE | row | 9] = SHORT | (9 ^ b);
-    table[SPACE | row | 10] = TAKE_BACK | SHORT;
-  }
-  for (const blank of [32, 9]) {
-    for (const next of [32, 9]) {
-      const pair = (next << 8) | blank;
-      table[pair] = SHORT | SPACE | (blank ^ 32);
-      table[LINE_START | pair] = (2 * SHORT) | LINE_START;
-      table[SPACE | pair] = (2 * SHORT) | SPACE;
-      const lineEnd = (blank << 8) | 10;
-      table[lineEnd] = table[LINE_START | lineEnd] = SHORT | LINE_START;
-      table[SPACE | lineEnd] = TAKE_BACK | (2 * SHORT) | LINE_START;
-    }
-    const trailing = (10 << 8) | blank;
-    table[trailing] = SHORT | LINE_START | (blank ^ 10);
-    table[LINE_START | trailing] = SHORT | LINE_START | (blank ^ 10);
-    table[SPACE | trailing] = TAKE_BACK | (2 * SHORT) | LINE_START | (blank ^ 10);
-  }
-  table[0x0a0a] = table[LINE_START | 0x0a0a] = LINE_START;
-  table[SPACE | 0x0a0a] = TAKE_BACK | SHORT | LINE_START;
+  return classes;
+}
 
-  // One lane depends on its own last lookup; two lanes side by side keep the CPU busy meanwhile.
-  const lane = new Int32Array(4); // write position and state of each lane
-  function squeeze(i, end) {
-    let w0 = lane[0], s0 = lane[1], w1 = lane[2], s1 = lane[3];
-    for (; i < end; i++) {
-      let pair = pairs[i];
-      let step = table[s0 | pair];
-      view.setUint16(w0 - (step >>> 31), pair ^ step, true);
-      w0 += 2 - ((step >>> 29) & 3);
-      s0 = step & 0x30000;
-      pair = pairs[i + LANE / 2];
-      step = table[s1 | pair];
-      view.setUint16(w1 - (step >>> 31), pair ^ step, true);
-      w1 += 2 - ((step >>> 29) & 3);
-      s1 = step & 0x30000;
-    }
-    lane[0] = w0; lane[1] = s0; lane[2] = w1; lane[3] = s1;
-  }
-
-  // A lane never sees the text before it, so a pending space stays with the caller until its next byte is known.
-  const stateAfter = (byte) => (byte === 32 || byte === 9 || byte === 10 ? LINE_START : WORD);
-  let before = 10;
-  let pending = false;
-  while (n > 0) {
-    const last = bytes[BASE + n - 1];
-    const filler = CHUNK - n;
-    if (filler > 0) bytes.fill(0x78, BASE + n, BASE + CHUNK);
-
-    lane[0] = BASE;
-    lane[1] = stateAfter(before);
-    lane[2] = BASE + LANE;
-    lane[3] = stateAfter(bytes[BASE + LANE - 1]);
-    const end = (BASE + LANE) / 2;
-    for (let i = BASE / 2; i < end; i += SLICE) squeeze(i, Math.min(i + SLICE, end));
-
-    let start = BASE;
-    let w = BASE;
-    for (let k = 0; k < 2; k++) {
-      const from = BASE + k * LANE;
-      if (lane[2 * k] === from) continue;
-      const held = lane[2 * k + 1] === SPACE;
-      const to = lane[2 * k] - (held ? 1 : 0);
-      if (to > from) {
-        if (pending && bytes[from] !== 10) {
-          if (k === 0) bytes[--start] = 32;
-          else bytes[w++] = 32;
-        }
-        if (w !== from) bytes.copyWithin(w, from, to);
-        w += to - from;
+// One pair from one state: which two bytes to write, how far back, and how far to advance.
+// A dropped first byte writes the byte already before it once more, one place back,
+// so every pair becomes the input pair xor a constant.
+function pairStep(state, pairClass) {
+  const byteOf = [0, 32, 10, 9];
+  const out = [];
+  let back = 0;
+  for (const c of [pairClass & 3, pairClass >> 2]) {
+    if (c === 0) {
+      out.push(0);
+      state = WORD;
+    } else if (c === 2) {
+      if (state === SPACE) {
+        if (out.length > 0) out.pop();
+        else back = 1;
       }
-      pending = held;
+      out.push(10);
+      state = LINE_START;
+    } else if (state === WORD) {
+      out.push(32);
+      state = SPACE;
+    } else if (out.length === 0) {
+      out.push(state === SPACE ? 32 : 10);
+      back = 1;
     }
-    if (filler > 0) {
-      w -= filler;
-      if ((last === 32 || last === 9) && w > start && bytes[w - 1] === 32) w--;
+  }
+  const low = out[0] ^ byteOf[pairClass & 3];
+  const high = out.length > 1 ? out[1] ^ byteOf[pairClass >> 2] : 0;
+  return { fix: low | (high << 8), back, advance: out.length - back, state };
+}
+
+function squeezeFile(n) {
+  const words = new Int32Array(bytes.buffer);
+  const view = new DataView(bytes.buffer);
+  const classes = pairClasses();
+
+  // Two pairs at once, by state << 8 | class of the second pair << 4 | class of the first.
+  // move: bit 0 how far back the first pair goes, 8-9 the next state,
+  // 25-27 where the second pair goes (signed), 28-31 how far to advance (signed).
+  const fix = new Int32Array(768);
+  const move = new Int32Array(768);
+  const steps = [];
+  for (let k = 0; k < 48; k++) steps.push(pairStep(k >> 4, k & 15));
+  for (let key = 0; key < 768; key++) {
+    const first = steps[((key >> 8) << 4) | (key & 15)];
+    const second = steps[(first.state << 4) | ((key >> 4) & 15)];
+    fix[key] = (second.fix << 16) | first.fix;
+    move[key] =
+      ((first.advance + second.advance) << 28) |
+      (((first.advance - second.back) & 7) << 25) |
+      (second.state << 8) |
+      first.back;
+  }
+
+  let at = BASE;
+  let state = LINE_START << 8;
+  function squeeze(from, to, w, s) {
+    const end = to | 0;
+    for (let i = from | 0; i < end; i = (i + 1) | 0) {
+      const word = words[i];
+      const key = classes[word & 0xffff] | (classes[word >>> 16] << 4) | s;
+      const m = move[key];
+      const out = word ^ fix[key];
+      view.setUint16((w - (m & 1)) | 0, out, true);
+      view.setUint16((w + ((m << 4) >> 29)) | 0, out >>> 16, true);
+      w = (w + (m >> 28)) | 0;
+      s = m & 0x300;
     }
-    writeAll(start, w);
-    if (filler > 0) return;
-    before = last;
+    at = w;
+    state = s;
+  }
+
+  let held = 0;
+  for (;;) {
+    // The last chunk is filled up to a whole word with newlines, which also trim its last line.
+    const isLast = n < CHUNK;
+    let added = 0;
+    if (isLast) {
+      do {
+        bytes[BASE + n++] = 10;
+        added++;
+      } while (n & 3);
+    }
+
+    const end = (BASE + n) >> 2;
+    for (let i = BASE >> 2; i < end; i += SLICE) squeeze(i, Math.min(i + SLICE, end), at, state);
+
+    const start = BASE - held;
+    if (isLast) {
+      writeAll(start, at - added);
+      return;
+    }
+    held = state === SPACE << 8 ? 1 : 0;
+    writeAll(start, at - held);
+    bytes[BASE - 1] = 32;
+    at = BASE;
     n = readChunk();
   }
 }

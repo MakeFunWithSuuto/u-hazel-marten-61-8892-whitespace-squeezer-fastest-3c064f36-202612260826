@@ -7,7 +7,8 @@
 A Node.js 22 whitespace normalizer that spends as little CPU time as it can. It squeezes every run of spaces and tabs to one space and trims every line.
 
 - `main.ts` is one `require`, because Node strips the types of `main.ts` at every start and that cost grows with the file.
-- `squeeze.js` reads 128 KiB at a time and squeezes in place, two bytes per table lookup and without branches. It works on both halves of a chunk in the same loop, so the CPU does not wait on one chain of lookups.
+- `squeeze.js` reads 128 KiB at a time and squeezes in place, four bytes per step and without branches on the text. A 64 KiB table turns each byte pair into one of 16 classes. The state and two classes pick a step from 768.
+- A dropped blank costs no shift: the step moves the write back by one and writes the byte already there again, so every step is an xor with a constant.
 
 ## Run it
 
