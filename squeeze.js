@@ -102,6 +102,10 @@ function squeezeFile(n) {
       first.back;
   }
 
+  // Squeezing in place is safe: the output never passes the word being read.
+  // Both pairs are always written whole. A byte that does not belong to the output
+  // lies at or after w, so the next write or the end of the chunk covers it.
+  // Branches on the text were slower on everything but clean prose.
   let at = BASE;
   let state = LINE_START << 8;
   function squeeze(from, to, w, s) {
